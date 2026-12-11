@@ -31,6 +31,10 @@
           <button id="removeScript" class="button" type="button" aria-label="移除剧本" hidden>移除</button>
         </div>
         <div class="settings-options">
+          <label class="region">同时审核 <select id="parallelScans">
+            <option value="1">1 条</option><option value="2" selected>2 条</option><option value="3">3 条</option>
+            <option value="4">4 条</option><option value="5">5 条</option>
+          </select></label>
           <label><input id="subtitles" type="checkbox" checked> 检查成片字幕与对白</label>
           <label><input id="speechReview" type="checkbox"> 显示对白转写差异</label>
           <label class="region">字幕区域 <select id="region"><option value="lower">画面下方</option><option value="bottom">靠底部</option><option value="middle">画面中部</option><option value="top">画面上方</option></select></label>
@@ -62,6 +66,11 @@
         <span class="script-symbol" aria-hidden="true">≡</span><span><strong id="quickScriptName">拖入剧本</strong><small id="quickScriptMeta">DOCX、TXT、MD</small></span>
       </button>
     </div>
+    <div class="queue-detection">
+      <label for="scanMode">检测模式</label>
+      <select id="scanMode"><option value="batch">批量检测</option><option value="single">单集检测</option></select>
+    </div>
+    <p id="queueSelectionHelp" class="queue-selection-help">Ctrl 点击多选，Shift 点击选一段。</p>
     <div id="queueItems" class="queue-items"></div>
     <div id="orbitDock" class="orbit-dock" hidden></div>
     <div id="visibleStatus" class="queue-status" hidden></div>

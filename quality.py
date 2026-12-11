@@ -84,7 +84,7 @@ def confirmed_spacing(votes, count):
     _,ratio,text,index=max(matches)
     return text,index,ratio
 
-def recognize(path, fps, duration, folder, progress, band, timestamps=None):
+def recognize(path, fps, duration, folder, progress, band, timestamps=None, *, checkpoint=lambda: None):
     dependency("ocrlib")
     from rapidocr_onnxruntime import RapidOCR
     engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1, use_angle_cls=False)
@@ -101,6 +101,7 @@ def recognize(path, fps, duration, folder, progress, band, timestamps=None):
         while data := process.stdout.read(width*height*3):
             if len(data) != width*height*3:
                 break
+            checkpoint()
             moment = float(timestamps[count*step]) if timestamps is not None and count*step<len(timestamps) else count * step / fps
             count += 1
             frame = np.frombuffer(data, np.uint8).reshape(height,width,3)
@@ -162,7 +163,7 @@ def recognize(path, fps, duration, folder, progress, band, timestamps=None):
     return [cue[:4]+[confirmed_spacing(cue[4],cue[5]),cue[5],cue[7].get(normalize(cue[2]),0),cue[8].get(normalize(cue[2]),0)]
             for cue in captions if cue[5]>1]
 
-def transcribe(path, folder):
+def transcribe(path, folder, *, checkpoint=lambda: None):
     dependency("asrlib")
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     from faster_whisper import WhisperModel
@@ -171,9 +172,16 @@ def transcribe(path, folder):
     with wave.open(str(wav),"rb") as audio:
         samples = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2").astype("float32")/32768
     cache = WORK/"models" if WORK.is_dir() else Path(__file__).parent/"models"
-    model = WhisperModel("base",device="cpu", compute_type="int8", download_root=str(cache))
+    model = WhisperModel("base",device="cpu", compute_type="int8", cpu_threads=2, download_root=str(cache))
+    checkpoint()
     segments,_ = model.transcribe(samples,language="zh",beam_size=5,word_timestamps=True)
-    return [(s.start,s.end,s.text.strip()) for s in segments if s.text.strip()]
+    speech=[]
+    for segment in segments:
+        checkpoint()
+        text=segment.text.strip()
+        if text:
+            speech.append((segment.start,segment.end,text))
+    return speech
 
 AUDIO = dict(
     rate=48000,
@@ -342,7 +350,7 @@ def insert_candidates(area, changes, pts, black):
         if b-a==1 and boundary>=31 or returns_to_shot:
             yield int(a),int(b),returns_to_shot
 
-def analyze(path, folder, script, subtitles, band, progress, *, speech_review=False):
+def analyze(path, folder, script, subtitles, band, progress, *, speech_review=False, checkpoint=lambda: None):
     progress(4,"正在逐帧解码")
     frames_raw, log = run("-i",path,"-map","0:v:0","-an","-vf",
                           "scale=96:170,format=gray,showinfo","-fps_mode","passthrough","-f","rawvideo","-")
@@ -422,7 +430,7 @@ def analyze(path, folder, script, subtitles, band, progress, *, speech_review=Fa
     captions, speech = [], []
     if subtitles:
         try:
-            captions = recognize(path,fps,duration,folder,progress,band,pts)
+            captions = recognize(path,fps,duration,folder,progress,band,pts,checkpoint=checkpoint)
             if not captions:
                 notes.append("字幕识别区域没有读到稳定字幕，可调整字幕区域后再试。")
         except Exception as e:
@@ -473,7 +481,7 @@ def analyze(path, folder, script, subtitles, band, progress, *, speech_review=Fa
     if subtitles or script:
         progress(78,"正在转写实际对白")
         try:
-            speech = transcribe(path,folder)
+            speech = transcribe(path,folder,checkpoint=checkpoint)
         except Exception as e:
             print("ASR:",repr(e),flush=True)
             notes.append("本次对白转写失败，无法核对对白与字幕。")

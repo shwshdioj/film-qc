@@ -15,7 +15,12 @@ const regions = {lower:[.55,1],bottom:[.72,1],middle:[.32,.81],top:[.05,.55]};
 const toleranceSlider = $('syncTolerance');
 const toleranceKey = 'qc-sync-tolerance';
 const scriptKey = 'qc-active-script';
+const parallelScans = $('parallelScans');
+const parallelKey = 'qc-parallel-scans';
+const scanMode = $('scanMode');
 const queue = [];
+const scanSelection = new Set();
+let selectionAnchor = null, activeBatch = null;
 let source = null, localUrl = '', script = null, result = null, marks = {}, filter = 'all', selected = null;
 let running = false, clipEnd = null, readingScript = false, scriptRevision = 0;
 
@@ -83,7 +88,12 @@ function updateTolerance() {
 try {
   const savedTolerance = localStorage.getItem(toleranceKey);
   if (savedTolerance !== null && Number.isFinite(Number(savedTolerance))) toleranceSlider.value=savedTolerance;
+  const savedParallelScans = localStorage.getItem(parallelKey);
+  if (Array.from(parallelScans.options).some(option=>option.value===savedParallelScans)) parallelScans.value=savedParallelScans;
 } catch {}
+parallelScans.onchange = () => {
+  try { localStorage.setItem(parallelKey,parallelScans.value); } catch {}
+};
 updateTolerance();
 toleranceSlider.oninput = () => {
   updateTolerance();
@@ -112,14 +122,28 @@ function status(message, percent) {
     $('localState').textContent='检测完成';
   }
 }
+function scanTargets() {
+  if (scanMode.value==='single') return source ? [source] : [];
+  if (scanSelection.size) return queue.filter(item=>scanSelection.has(item));
+  const remaining=queue.filter(item=>item.state!=='done');
+  return remaining.length ? remaining : [...queue];
+}
 function lock(value) {
   running = value;
-  for (const id of ['videoFile','scriptFile','quickScriptDrop','removeScript','subtitles','region']) $(id).disabled = value;
+  for (const id of ['videoFile','scriptFile','quickScriptDrop','removeScript','subtitles','region','scanMode']) $(id).disabled = value;
+  parallelScans.disabled=value || scanMode.value==='single';
   $('speechReview').disabled = value || !$('subtitles').checked;
-  $('scan').disabled = value || readingScript || !queue.length;
-  const remaining=queue.filter(item=>item.state==='pending' || item.state==='error').length;
-  $('scan').textContent=queue.length<2?'开始检测':remaining?'审核 '+remaining+' 条成片':'重新审核全部';
+  const count=scanTargets().length;
+  $('scan').disabled = value ? !activeBatch || activeBatch.changing : readingScript || !count;
+  $('scan').textContent = value ? (activeBatch?.paused ? '继续检测' : '暂停检测') :
+    count>1 ? '审核 '+count+' 条' : '开始检测';
 }
+scanMode.onchange=()=>{
+  scanSelection.clear();
+  selectionAnchor=source;
+  lock(running);
+  renderQueue();
+};
 function clearScript() {
   scriptRevision++;
   readingScript = false;
@@ -269,14 +293,14 @@ async function restoreScript() {
     }
   }
 }
-function resetQueueReports() {
-  for (const item of queue) {
+function resetQueueReports(items=queue) {
+  for (const item of items) {
     item.state='pending';
     delete item.result;
     delete item.error;
     delete item.progress;
   }
-  showReport(source);
+  if (items.includes(source)) showReport(source);
   renderQueue();
 }
 async function importScript(file) {
@@ -338,42 +362,103 @@ async function scanVideo(item, config, notify) {
   for (;;) {
     const data=await json('/api/jobs/'+job.id);
     if (data.state==='error') throw new Error(data.message);
-    notify(data.message,data.progress);
     if (data.state==='done') {
       item.result=data.result;
       recoverPreviousReviews(item,job.id);
       return;
     }
+    notify(data.message,data.progress,Boolean(data.paused));
     await new Promise(resolve=>setTimeout(resolve,650));
   }
 }
-$('scan').onclick = async () => {
-  if (!queue.length || running || readingScript) return;
-  let jobs=queue.filter(item=>item.state!=='done');
-  if (!jobs.length) {
-    resetQueueReports();
-    jobs=[...queue];
+function batchControl(batch, action) {
+  return '/api/batches/'+batch.id+'/'+action;
+}
+window.addEventListener('pagehide',event=>{
+  if (!event.persisted && activeBatch) navigator.sendBeacon(batchControl(activeBatch,'resume'));
+});
+async function toggleBatchPause(batch) {
+  if (!batch || batch.changing) return;
+  const pausing=!batch.paused;
+  if (pausing) {
+    batch.paused=true;
+    batch.gate=new Promise(resolve=>{ batch.release=resolve; });
   }
-  const config={scriptId:script?.id,band:regions[$('region').value],subtitles:$('subtitles').checked,
+  batch.changing=true;
+  lock(true);
+  batch.refresh();
+  try {
+    await json(batchControl(batch,pausing?'pause':'resume'),{method:'POST'});
+    if (!pausing) {
+      batch.paused=false;
+      batch.release();
+    }
+  } catch (error) {
+    if (pausing) {
+      batch.paused=false;
+      batch.release();
+    }
+    if (activeBatch===batch) status(error.message);
+    return;
+  } finally {
+    batch.changing=false;
+    if (activeBatch===batch) lock(true);
+    else if (pausing && batch.paused) await json(batchControl(batch,'resume'),{method:'POST'}).catch(()=>{});
+  }
+  if (activeBatch===batch) batch.refresh();
+}
+$('scan').onclick = async () => {
+  if (running) return toggleBatchPause(activeBatch);
+  if (readingScript) return;
+  const jobs=scanTargets();
+  if (!jobs.length) return;
+  const batch={id:crypto.randomUUID().replaceAll('-',''),paused:false,changing:false,refresh:updateProgress};
+  activeBatch=batch;
+  const config={batch:batch.id,scriptId:script?.id,band:regions[$('region').value],subtitles:$('subtitles').checked,
                 speechReview:$('subtitles').checked && $('speechReview').checked};
-  let finished=0, failures=0;
+  const workers=Math.min(Number(parallelScans.value),jobs.length);
+  const active=new Set();
+  const pending=new Set(jobs);
+  let next=0, finished=0, failures=0;
+  function updateProgress() {
+    const settled=finished+failures;
+    const total=settled+active.size+queue.filter(item=>pending.has(item)).length;
+    const work=[...active].reduce((sum,item)=>sum+item.progress,settled*100);
+    const first=active.values().next().value;
+    const waiting=batch.paused && [...active].some(item=>!item.paused);
+    const message=batch.paused ? (waiting ? '正在暂停 · 等待当前检测步骤结束' : '已暂停 · 可继续检测') :
+      jobs.length===1 && first ? first.name+' · '+first.message :
+      '批量审核 · '+active.size+' 条处理中 · '+settled+'/'+total+' 条已处理';
+    document.body.dataset.phase=batch.paused?'paused':'scanning';
+    $('localState').textContent=batch.paused?(waiting?'正在暂停':'检测已暂停'):'正在检测';
+    status(message,Math.min(99,Math.round(work/(total || 1))));
+    renderQueue();
+  }
   document.body.dataset.phase='scanning';
   $('localState').textContent='正在检测';
   $('settings').open=false;
   lock(true);
-  try {
-    for (const item of jobs) {
+  async function worker() {
+    while (next<jobs.length) {
+      while (batch.paused) await batch.gate;
+      if (next>=jobs.length) return;
+      const item=jobs[next++];
+      pending.delete(item);
       if (!queue.includes(item)) continue;
+      active.add(item);
       item.state='running';
       item.progress=0;
-      renderQueue();
+      item.message='等待检测';
+      item.paused=false;
+      item.result=null;
+      if (source===item) showReport(item);
+      updateProgress();
       try {
-        await scanVideo(item,config,(message,percent)=>{
-          item.progress=percent;
+        await scanVideo(item,config,(message,percent,paused)=>{
+          item.progress=Math.max(item.progress,percent);
           item.message=message;
-          status((jobs.length>1 ? '批量审核 · ' : '')+item.name+' · '+message,
-            Math.round((finished+failures+percent/100)*100/jobs.length));
-          renderQueue();
+          item.paused=paused;
+          updateProgress();
         });
         item.state='done';
         finished++;
@@ -382,14 +467,20 @@ $('scan').onclick = async () => {
         item.error=error.message;
         failures++;
       }
+      active.delete(item);
       if (source===item) showReport(item);
-      renderQueue();
+      updateProgress();
     }
+  }
+  try {
+    await Promise.all(Array.from({length:workers},worker));
     status(jobs.length===1 && failures ? '检测失败 · '+jobs[0].error :
       jobs.length===1 ? '检查完成' : '批量审核完成 · 成功 '+finished+' 条'+(failures?' · 失败 '+failures+' 条':''),
-      failures===jobs.length ? undefined : 100);
+      finished ? 100 : undefined);
   } finally {
-    if (document.body.dataset.phase==='scanning') {
+    activeBatch=null;
+    if (batch.paused && !batch.changing) void json(batchControl(batch,'resume'),{method:'POST'}).catch(()=>{});
+    if (['scanning','paused'].includes(document.body.dataset.phase)) {
       document.body.dataset.phase='idle';
       $('localState').textContent='本机运行';
     }
@@ -397,19 +488,44 @@ $('scan').onclick = async () => {
     renderQueue();
   }
 };
+function chooseQueueItem(item, event) {
+  const multiple=scanMode.value==='batch' && !running;
+  if (multiple && event.shiftKey) {
+    const first=queue.indexOf(selectionAnchor || source || item);
+    const last=queue.indexOf(item);
+    if (!event.ctrlKey && !event.metaKey) scanSelection.clear();
+    for (const clip of queue.slice(Math.min(first,last),Math.max(first,last)+1)) scanSelection.add(clip);
+  } else if (multiple && (event.ctrlKey || event.metaKey)) {
+    if (!scanSelection.delete(item)) scanSelection.add(item);
+    selectionAnchor=item;
+  } else if (!running) {
+    scanSelection.clear();
+    selectionAnchor=item;
+  }
+  selectVideo(item);
+  lock(running);
+  renderQueue();
+  if (!(multiple && (event.shiftKey || event.ctrlKey || event.metaKey)) && $('queuePanel').classList.contains('drawer-open')) toggleQueue(false);
+}
 function renderQueue() {
   const list=$('queueItems');
   $('exportBatch').disabled=!queue.some(item=>item.state==='done');
-  $('queueStatus').textContent=queue.length ? queue.length+' 条成片 · '+queue.filter(item=>item.state==='done').length+' 条已完成' : '暂无成片';
+  const active=queue.filter(item=>item.state==='running').length;
+  const picked=scanSelection.size;
+  $('queueSelectionHelp').hidden=scanMode.value==='single';
+  $('queueStatus').textContent=queue.length ? queue.length+' 条成片 · '+queue.filter(item=>item.state==='done').length+' 条已完成'+(active?' · '+active+' 条处理中':picked?' · 已选 '+picked+' 条':'') : '暂无成片';
   list.replaceChildren();
   if (!queue.length) list.append(node('p','queue-empty','将一条或多条成片拖到上方。'));
   for (const item of queue) {
-    const row=node('div','queue-item'+(source===item?' active':''));
-    row.dataset.state=item.state;
+    const picked=scanSelection.has(item);
+    const paused=item.state==='running' && item.paused;
+    const row=node('div','queue-item'+(source===item?' active':'')+(picked?' queued-for-scan':''));
+    row.dataset.state=paused?'paused':item.state;
     const choose=node('button','queue-open');
     choose.type='button';
-    choose.setAttribute('aria-pressed',String(source===item));
-    const stateLabels={pending:'待检测',running:(item.message || '检测中')+' '+item.progress+'%',done:'检测完成',error:item.error || '检测失败'};
+    choose.setAttribute('aria-pressed',String(scanMode.value==='single'?source===item:picked));
+    if (source===item) choose.setAttribute('aria-current','true');
+    const stateLabels={pending:'待检测',running:(paused?'已暂停':item.message || '检测中')+' '+item.progress+'%',done:'检测完成',error:item.error || '检测失败'};
     const episode=item.result?.episode;
     const summary=item.result ? (episode?.state==='identified' ? episodeLabel(episode.number)+' · ' : episode ? '集数待确认 · ' : '')+reportIssues(item.result).length+' 个提示' : stateLabels[item.state];
     const file=node('div','queue-file');
@@ -419,7 +535,7 @@ function renderQueue() {
     dot.setAttribute('aria-hidden','true');
     file.append(dot,name);
     choose.append(file,node('span','',summary));
-    choose.onclick=()=>{selectVideo(item);if ($('queuePanel').classList.contains('drawer-open')) toggleQueue(false);};
+    choose.onclick=event=>chooseQueueItem(item,event);
     const remove=node('button','button small queue-remove','×');
     remove.type='button';
     remove.setAttribute('aria-label','移除 '+item.name);
@@ -427,6 +543,8 @@ function renderQueue() {
     remove.onclick=()=>{
       const index=queue.indexOf(item);
       queue.splice(index,1);
+      scanSelection.delete(item);
+      if (selectionAnchor===item) selectionAnchor=null;
       if (item===source) selectVideo(queue[Math.min(index,queue.length-1)] || null);
       lock(running);
       renderQueue();

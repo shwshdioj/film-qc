@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from threading import Lock
+from threading import Condition, Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 import argparse, functools, hashlib, json, mimetypes, os, re, shutil, sys, webbrowser
 
@@ -16,7 +16,9 @@ JOBS={}
 FILES={}
 SCRIPTS={}
 LOCK=Lock()
-POOL=ThreadPoolExecutor(max_workers=1)
+PAUSE=Condition(LOCK)
+PAUSED_BATCHES=set()
+POOL=ThreadPoolExecutor(max_workers=5)
 RUNTIME=TemporaryDirectory(prefix="film-qc-")
 DATA=Path(RUNTIME.name)
 SCRIPT_LIBRARY=(ROOT.parent.parent/"work"/"script-library") if (ROOT.parent.parent/"work").is_dir() else ROOT/".scripts"
@@ -37,16 +39,25 @@ def script_metadata(key,record):
     return {"id":key,"name":record["name"],"episodes":len(episodes),
             "numbered":sum(e["number"] is not None for e in episodes),"lines":sum(len(e["lines"]) for e in episodes)}
 
-def scan(key, path, config):
+def scan(key, path, config, batch):
+    def checkpoint():
+        with PAUSE:
+            if batch in PAUSED_BATCHES:
+                JOBS[key]["paused"]=True
+                PAUSE.wait_for(lambda: batch not in PAUSED_BATCHES)
+                JOBS[key].pop("paused",None)
+
     def progress(value, message):
         with LOCK:
             JOBS[key].update(progress=value, message=message)
+        checkpoint()
     try:
         folder=DATA/key
         folder.mkdir()
         reference=saved_script(config["script"])
         result=analyze(path,folder,reference["data"] if reference else None,config["subtitles"],config["band"],progress,
-                       speech_review=config["speech_review"])
+                       speech_review=config["speech_review"],checkpoint=checkpoint)
+        checkpoint()
         with LOCK:
             JOBS[key].update(state="done", progress=100, message="检查完成", result=result)
     except Exception as e:
@@ -153,6 +164,16 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         if self.headers.get("Sec-Fetch-Site") not in (None,"same-origin","none"):
             return self.response(403,{"error":"仅允许本机页面发起检查"})
+        control=re.fullmatch(r"/api/batches/([a-f0-9]{32})/(pause|resume)",self.path)
+        if control:
+            batch, action=control.groups()
+            with PAUSE:
+                if action=="pause":
+                    PAUSED_BATCHES.add(batch)
+                else:
+                    PAUSED_BATCHES.discard(batch)
+                    PAUSE.notify_all()
+            return self.response(200,{"paused":action=="pause"})
         try:
             length=int(self.headers.get("Content-Length",0))
             if self.path=="/api/videos":
@@ -162,6 +183,9 @@ class Handler(SimpleHTTPRequestHandler):
             if self.path!="/api/jobs" or not (0<length<=32_000):
                 return self.response(400,{"error":"检测请求无效"})
             obj=json.loads(self.rfile.read(length))
+            batch=obj.get("batch")
+            if batch is not None and (not isinstance(batch,str) or not re.fullmatch(r"[a-f0-9]{32}",batch)):
+                return self.response(400,{"error":"检测批次无效"})
             file_id=obj.get("id")
             path=FILES.get(file_id)
             if not path:
@@ -175,13 +199,15 @@ class Handler(SimpleHTTPRequestHandler):
             config={"script":script_id,"band":band,"subtitles":bool(obj.get("subtitles",True)),
                     "speech_review":bool(obj.get("speechReview",False))}
             fingerprint={"id":file_id,"last":path.stat().st_mtime_ns,**config}
+            if batch is not None:
+                fingerprint["batch"]=batch
             key=hashlib.sha256(json.dumps(fingerprint,sort_keys=True).encode()).hexdigest()[:20]
             with LOCK:
                 if key not in JOBS or JOBS[key]["state"]=="error":
                     JOBS[key]={"state":"running","progress":0,"message":"等待检测"}
                     if (DATA/key).exists():
                         shutil.rmtree(DATA/key)
-                    POOL.submit(scan,key,path,config)
+                    POOL.submit(scan,key,path,config,batch)
             return self.response(202,{"id":key})
         except (ValueError,TypeError,OSError,AttributeError) as e:
             return self.response(400,{"error":str(e)})
@@ -255,6 +281,9 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
+            with PAUSE:
+                PAUSED_BATCHES.clear()
+                PAUSE.notify_all()
             POOL.shutdown(cancel_futures=True)
 
 if __name__=="__main__":
