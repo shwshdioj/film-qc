@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!requirements.txt
+!server.py
+!quality.py
+!script_match.py
+!serve_web.py
+!web/
+!web/**

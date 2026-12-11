@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="application-name" content="film-qc-local">
+<title>成片质检</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body data-phase="idle">
+<header class="top">
+  <button id="queueToggle" class="button queue-toggle" type="button" aria-controls="queuePanel" aria-expanded="false">队列</button>
+  <h1 class="wordmark"><span class="mark" aria-hidden="true"><i></i></span>成片质检</h1>
+  <div id="currentClip" class="current-clip" hidden><strong id="currentName"></strong><span id="videoMeta"></span></div>
+  <div class="header-actions">
+    <span class="local"><i></i><span id="localState">本机运行</span></span>
+    <details id="episodePanel" class="popover episode" hidden>
+      <summary class="button" id="episodeTrigger">剧本匹配</summary>
+      <div class="popover-body episode-body" aria-label="剧本集数匹配">
+        <h2 id="episodeTitle"></h2><p id="episodeSummary"></p><div id="episodeCandidates" class="episode-candidates"></div>
+        <details id="episodeEvidence" class="episode-evidence" open><summary id="episodeEvidenceTitle">台词锚点</summary><div id="episodeAnchors" class="episode-anchors"></div></details>
+      </div>
+    </details>
+    <details id="settings" class="popover settings">
+      <summary class="button">检测设置</summary>
+      <div class="popover-body">
+        <h2>检测设置</h2>
+        <div class="script-choice">
+          <label id="scriptDrop" class="file script-drop"><span><strong id="scriptName">导入剧本</strong><small id="scriptMeta">拖入或点选 DOCX、TXT、MD</small></span><input id="scriptFile" type="file" accept=".docx,.txt,.md"></label>
+          <button id="removeScript" class="button" type="button" aria-label="移除剧本" hidden>移除</button>
+        </div>
+        <div class="settings-options">
+          <label><input id="subtitles" type="checkbox" checked> 检查成片字幕与对白</label>
+          <label><input id="speechReview" type="checkbox"> 显示对白转写差异</label>
+          <label class="region">字幕区域 <select id="region"><option value="lower">画面下方</option><option value="bottom">靠底部</option><option value="middle">画面中部</option><option value="top">画面上方</option></select></label>
+          <div class="sync-control">
+            <label for="syncTolerance">字幕同步容差</label><output id="syncToleranceValue" for="syncTolerance">0.65 秒</output>
+            <input id="syncTolerance" type="range" min="0.20" max="2.00" step="0.05" value="0.65" aria-describedby="syncHelp">
+            <small id="syncHelp">字幕与对白偏差超过容差才提示。</small>
+          </div>
+          <label><input id="autoNext" type="checkbox" checked> 标记后跳到下一条待复核问题</label>
+          <label class="region">星际动效 <select id="ambientToggle"><option value="system">跟随系统</option><option value="on">开启</option><option value="off">关闭</option></select></label>
+        </div>
+      </div>
+    </details>
+    <button id="keyboardHelp" type="button" class="button icon-button" aria-label="快捷键">?</button>
+    <button id="scan" type="button" class="button primary" disabled>开始检测</button>
+  </div>
+  <div id="progress" class="header-progress" hidden><progress id="bar" max="100" value="0" aria-label="检测进度"></progress></div>
+  <span id="progressText" class="sr-only" role="status"></span>
+</header>
+<main class="workspace">
+  <aside id="queuePanel" class="queue-panel" aria-label="成片审核队列">
+    <header class="section-head"><div><h2>成片队列</h2><p id="queueStatus">暂无成片</p></div><button id="queueClose" class="button icon-button queue-close" type="button" aria-label="关闭队列">×</button></header>
+    <div class="queue-add">
+      <label id="drop" class="file drop">
+        <span class="upload-symbol" aria-hidden="true">+</span><span><strong id="videoName">拖入成片，可多选</strong><small>MP4、MOV、WebM 等</small></span>
+        <input id="videoFile" type="file" multiple accept=".mp4,.mov,.m4v,.webm,.mkv">
+      </label>
+      <button id="quickScriptDrop" class="file script-drop quick-script" type="button">
+        <span class="script-symbol" aria-hidden="true">≡</span><span><strong id="quickScriptName">拖入剧本</strong><small id="quickScriptMeta">DOCX、TXT、MD</small></span>
+      </button>
+    </div>
+    <div id="queueItems" class="queue-items"></div>
+    <div id="orbitDock" class="orbit-dock" hidden></div>
+    <div id="visibleStatus" class="queue-status" hidden></div>
+    <footer class="queue-footer"><button id="exportBatch" class="button" type="button" disabled>导出批量报告</button></footer>
+  </aside>
+  <button type="button" id="queueShade" class="queue-shade" aria-label="关闭队列" hidden></button>
+  <section class="preview" aria-label="成片预览">
+    <div id="previewDock" class="preview-dock">
+      <div id="playback" class="playback">
+        <div id="monitor" class="monitor">
+          <div id="emptyVideo" class="empty-video">
+            <div id="orbitHome" class="orbit-home"><div id="spaceScene" class="space-scene" aria-hidden="true"><canvas id="orbitCanvas"></canvas><div class="scan-sweep"></div></div></div>
+            <div class="empty-copy">
+              <h2>载入成片<br>开始复核</h2>
+              <p>检查画面、音频和字幕，按时间码逐帧复核。</p>
+              <div><button id="chooseClip" type="button" class="button primary">选择成片</button></div>
+            </div>
+            <span class="stage-corner top-corner" aria-hidden="true"></span><span class="stage-corner bottom-corner" aria-hidden="true"></span>
+          </div>
+          <video id="video" preload="metadata" playsinline hidden></video>
+          <p id="videoError" class="video-error" hidden>浏览器无法预览此编码，仍可查看清单和问题截图。</p>
+        </div>
+        <div id="playerControls" class="player-controls" hidden>
+          <div class="timeline" id="timeline">
+            <div id="timelineTracks" class="timeline-tracks" aria-label="问题时间线"></div>
+            <div class="seek-row"><input id="videoSeek" type="range" min="0" max="0" step="0.001" value="0" aria-label="播放位置"><span id="playhead" aria-hidden="true"></span></div>
+          </div>
+          <div class="tools">
+            <div id="frameTools" class="frame-tools" hidden>
+              <button type="button" class="button small" id="before">前一帧</button>
+              <span class="frame-readout"><output id="frameTime"></output><span id="frameNumber"></span></span>
+              <button type="button" class="button small" id="after">后一帧</button>
+            </div>
+            <button id="playPause" class="button small" type="button">播放</button>
+            <button id="muteVideo" class="button small" type="button" aria-pressed="false">静音</button>
+            <input id="videoVolume" type="range" min="0" max="1" step="0.05" value="1" aria-label="音量">
+            <span id="playerTime" class="sr-only"></span>
+            <div class="preview-actions">
+              <button type="button" class="button small" id="replay">回放片段</button>
+              <button id="expandPreview" class="button small" type="button" disabled>放大</button>
+            </div>
+          </div>
+        </div>
+        <div id="stills" class="stills" hidden></div>
+      </div>
+    </div>
+  </section>
+  <section class="results" aria-label="问题清单">
+    <header class="section-head"><h2>问题清单</h2><output id="reviewPosition" class="mono">— / —</output></header>
+    <div class="filters" aria-label="筛选问题">
+      <button type="button" data-filter="all" aria-pressed="true">全部 <span id="totalCount">—</span></button>
+      <button type="button" data-filter="picture" aria-pressed="false">画面 <span id="imageCount">—</span></button>
+      <button type="button" data-filter="audio" aria-pressed="false">音频 <span id="audioCount">—</span></button>
+      <button type="button" data-filter="subtitle" aria-pressed="false">字幕 <span id="captionCount">—</span></button>
+      <button type="button" data-filter="unreviewed" aria-pressed="false">待复核 <span id="openCount">—</span></button>
+    </div>
+    <div class="results-toolbar">
+      <label><span class="sr-only">问题排序</span><select id="issueSort"><option value="time">按时间</option><option value="severity">按严重程度</option></select></label>
+      <span class="review-progress">已处理 <strong id="reviewCount">—</strong><span id="reviewTotal"></span><progress id="reviewBar" max="1" value="0" aria-label="复核进度"></progress></span>
+      <button id="download" type="button" class="button small" disabled>导出报告</button>
+    </div>
+    <section id="audioSummary" class="audio-summary" aria-label="音频测量摘要" hidden><p id="audioSummaryMessage" hidden></p><dl id="audioMetrics"></dl></section>
+    <div id="notes"></div>
+    <div id="reviewDone" class="review-done" hidden><span>本片已全部复核</span><button id="nextClip" type="button" class="button small" hidden>下一条成片</button></div>
+    <div id="findings" class="findings"></div>
+  </section>
+</main>
+<div id="gravityPointer" class="gravity-pointer" aria-hidden="true" hidden></div>
+<dialog id="previewDialog" aria-labelledby="previewTitle">
+  <header class="section-head"><h2 id="previewTitle">成片预览</h2><button id="closePreview" class="button small" type="button" autofocus>返回清单</button></header>
+  <div id="expandedDock"></div>
+</dialog>
+<dialog id="shortcuts" class="shortcuts" aria-labelledby="shortcutTitle">
+  <header class="section-head"><h2 id="shortcutTitle">复核快捷键</h2><form method="dialog"><button type="submit" class="button small">关闭</button></form></header>
+  <dl><dt>↑ / ↓</dt><dd>上一条 / 下一条问题</dd><dt>← / →</dt><dd>逐帧移动</dd><dt>Shift + ← / →</dt><dd>移动一秒</dd><dt>空格</dt><dd>播放或暂停</dd><dt>R</dt><dd>回放问题片段</dd><dt>1 / 2 / 0</dt><dd>确认 / 排除 / 撤销</dd><dt>F</dt><dd>放大或返回</dd><dt>?</dt><dd>快捷键帮助</dd></dl>
+</dialog>
+</body>
+</html>
